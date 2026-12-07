@@ -17,7 +17,9 @@ else
   UNAME_S := $(shell uname -s)
   UNAME_M := $(shell uname -m)
   ifeq ($(UNAME_S),Linux)
-    CLANG_FLAGS=-fPIC -shared
+    # Bind calls to our own exported functions (ckzg and the bundled blst) at link time,
+    # so another blst or ckzg already loaded in the process cannot replace them.
+    CLANG_FLAGS=-fPIC -shared -Wl,-Bsymbolic
     JNI_INCLUDE_FOLDER=linux
     ifeq ($(UNAME_M),x86_64)
         OS_ARCH=amd64
