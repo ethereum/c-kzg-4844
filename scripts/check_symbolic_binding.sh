@@ -8,6 +8,10 @@ lib="${1:?usage: $0 <library.so>}"
 
 exported=$(readelf --dyn-syms -W "$lib" |
   awk '$7 != "UND" && ($5 == "GLOBAL" || $5 == "WEAK") { sub(/@.*/, "", $8); print $8 }' | sort -u)
+if [ -z "$exported" ]; then
+  echo "::error::no exported symbols found in $lib"
+  exit 1
+fi
 relocated=$(readelf -r -W "$lib" |
   awk '$3 ~ /JUMP_SLOT|GLOB_DAT/ { sub(/@.*/, "", $5); print $5 }' | sort -u)
 self_bound=$(comm -12 <(echo "$exported") <(echo "$relocated"))
