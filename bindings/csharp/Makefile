@@ -26,6 +26,9 @@ else
 	UNAME_M := $(shell uname -m)
 	ifeq ($(UNAME_S),Linux)
 		EXTENSION ?= ".so"
+		# Bind calls to our own exported functions (ckzg and the bundled blst) at link time,
+		# so another blst or ckzg already loaded in the process cannot replace them.
+		CFLAGS += -Wl,-Bsymbolic
 		ifeq ($(UNAME_M),x86_64)
 			LOCATION ?= linux-x64
 		else
