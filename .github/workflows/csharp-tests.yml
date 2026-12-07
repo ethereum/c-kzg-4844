@@ -63,6 +63,9 @@ jobs:
       run: ${{ matrix.target.reqs }}
     - name: Build native library for ${{ matrix.target.location }} using native capabilities
       run: make ckzg -C bindings/csharp CC=clang EXTENSION=${{matrix.target.ext}} LOCATION=${{matrix.target.location}} ARCH=${{matrix.target.arch}}
+    - name: Check symbol binding
+      if: runner.os == 'Linux'
+      run: scripts/check_symbolic_binding.sh bindings/csharp/Ckzg.Bindings/runtimes/${{ matrix.target.location }}/native/ckzg.so
     - name: Upload artifacts
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
