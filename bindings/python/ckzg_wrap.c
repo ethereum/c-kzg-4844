@@ -92,10 +92,15 @@ static PyObject *compute_kzg_proof_wrap(PyObject *self, PyObject *args) {
   if (py_y == NULL)
     return PyErr_NoMemory();
   PyObject *py_proof = PyBytes_FromStringAndSize(NULL, BYTES_PER_PROOF);
-  if (py_proof == NULL)
+  if (py_proof == NULL) {
+    Py_DECREF(py_y);
     return PyErr_NoMemory();
+  }
 
+  /* The tuple takes its own references, so drop ours. */
   PyObject *out = PyTuple_Pack(2, py_proof, py_y);
+  Py_DECREF(py_proof);
+  Py_DECREF(py_y);
   if (out == NULL)
     return PyErr_NoMemory();
 
@@ -324,7 +329,7 @@ static PyObject *compute_cells_wrap(PyObject *self, PyObject *args) {
     PyObject *cell_bytes =
         PyBytes_FromStringAndSize((const char *)&cells[i], BYTES_PER_CELL);
     if (cell_bytes == NULL) {
-      Py_DECREF(cell_bytes);
+      Py_DECREF(output_cells);
       ret = PyErr_Format(PyExc_MemoryError,
                          "Failed to allocate memory for cell bytes");
       goto out;
@@ -401,7 +406,7 @@ static PyObject *compute_cells_and_kzg_proofs_wrap(PyObject *self,
     PyObject *cell_bytes =
         PyBytes_FromStringAndSize((const char *)&cells[i], BYTES_PER_CELL);
     if (cell_bytes == NULL) {
-      Py_DECREF(cell_bytes);
+      Py_DECREF(output_cells);
       ret = PyErr_Format(PyExc_MemoryError,
                          "Failed to allocate memory for cell bytes");
       goto out;
@@ -413,6 +418,7 @@ static PyObject *compute_cells_and_kzg_proofs_wrap(PyObject *self,
   /* Convert our proofs result to a list of bytes objects */
   PyObject *output_proofs = PyList_New(CELLS_PER_EXT_BLOB);
   if (output_proofs == NULL) {
+    Py_DECREF(output_cells);
     ret = PyErr_Format(PyExc_MemoryError,
                        "Failed to allocate memory for output proofs");
     goto out;
@@ -422,7 +428,8 @@ static PyObject *compute_cells_and_kzg_proofs_wrap(PyObject *self,
     PyObject *proof_bytes =
         PyBytes_FromStringAndSize((const char *)&proofs[i], BYTES_PER_PROOF);
     if (proof_bytes == NULL) {
-      Py_DECREF(proof_bytes);
+      Py_DECREF(output_cells);
+      Py_DECREF(output_proofs);
       ret = PyErr_Format(PyExc_MemoryError,
                          "Failed to allocate memory for proof bytes");
       goto out;
@@ -431,7 +438,10 @@ static PyObject *compute_cells_and_kzg_proofs_wrap(PyObject *self,
     PyList_SetItem(output_proofs, i, proof_bytes);
   }
 
+  /* The tuple takes its own references, so drop ours. */
   PyObject *cells_and_proofs = PyTuple_Pack(2, output_cells, output_proofs);
+  Py_DECREF(output_cells);
+  Py_DECREF(output_proofs);
   if (cells_and_proofs == NULL) {
     ret = PyErr_Format(PyExc_RuntimeError,
                        "failed to make tuple of cells and proofs");
@@ -557,6 +567,7 @@ static PyObject *recover_cells_and_kzg_proofs_wrap(PyObject *self,
   }
   PyObject *recovered_proofs_list = PyList_New(CELLS_PER_EXT_BLOB);
   if (recovered_proofs_list == NULL) {
+    Py_DECREF(recovered_cells_list);
     ret = PyErr_Format(PyExc_MemoryError,
                        "Failed to allocate memory for return list of proofs");
     goto out;
@@ -566,7 +577,8 @@ static PyObject *recover_cells_and_kzg_proofs_wrap(PyObject *self,
     PyObject *cell_bytes = PyBytes_FromStringAndSize(
         (const char *)&recovered_cells[i], BYTES_PER_CELL);
     if (cell_bytes == NULL) {
-      Py_DECREF(cell_bytes);
+      Py_DECREF(recovered_cells_list);
+      Py_DECREF(recovered_proofs_list);
       ret = PyErr_Format(PyExc_MemoryError,
                          "Failed to allocate memory for cell bytes");
       goto out;
@@ -577,7 +589,8 @@ static PyObject *recover_cells_and_kzg_proofs_wrap(PyObject *self,
     PyObject *proof_bytes = PyBytes_FromStringAndSize(
         (const char *)&recovered_proofs[i], BYTES_PER_PROOF);
     if (proof_bytes == NULL) {
-      Py_DECREF(proof_bytes);
+      Py_DECREF(recovered_cells_list);
+      Py_DECREF(recovered_proofs_list);
       ret = PyErr_Format(PyExc_MemoryError,
                          "Failed to allocate memory for proof bytes");
       goto out;
@@ -587,8 +600,11 @@ static PyObject *recover_cells_and_kzg_proofs_wrap(PyObject *self,
   }
 
   /* Pack recovered cells/proofs into a tuple */
+  /* The tuple takes its own references, so drop ours. */
   PyObject *recovered_cells_and_proofs =
       PyTuple_Pack(2, recovered_cells_list, recovered_proofs_list);
+  Py_DECREF(recovered_cells_list);
+  Py_DECREF(recovered_proofs_list);
   if (recovered_cells_and_proofs == NULL) {
     ret = PyErr_Format(PyExc_RuntimeError,
                        "failed to make tuple of recovered cells and proofs");
