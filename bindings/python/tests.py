@@ -1,4 +1,5 @@
 import glob
+import sys
 import yaml
 
 import ckzg
@@ -253,6 +254,33 @@ def test_verify_cell_kzg_proof_batch(ts):
         assert valid == expected_valid, f"{test_file}\n{valid=}\n{expected_valid=}"
 
 
+def test_no_reference_leaks(ts):
+    # Each object returned inside a tuple must be owned only by that tuple, so
+    # once the tuple is unpacked and dropped it has exactly as many references
+    # as a fresh local object of the same type (compared against a baseline
+    # because sys.getrefcount() results vary between Python versions).
+    blob = bytes(131072)  # BYTES_PER_BLOB
+    z = bytes(32)  # BYTES_PER_FIELD_ELEMENT
+
+    def refs_like_a_fresh_local(obj, baseline):
+        return sys.getrefcount(obj) == sys.getrefcount(baseline)
+
+    proof, y = ckzg.compute_kzg_proof(blob, z, ts)
+    fresh_bytes = bytes(48) + b"x"
+    assert refs_like_a_fresh_local(proof, fresh_bytes), f"proof leaked: {sys.getrefcount(proof)=}"
+    assert refs_like_a_fresh_local(y, fresh_bytes), f"y leaked: {sys.getrefcount(y)=}"
+
+    cells, proofs = ckzg.compute_cells_and_kzg_proofs(blob, ts)
+    fresh_list = list(range(3))
+    assert refs_like_a_fresh_local(cells, fresh_list), f"cells leaked: {sys.getrefcount(cells)=}"
+    assert refs_like_a_fresh_local(proofs, fresh_list), f"proofs leaked: {sys.getrefcount(proofs)=}"
+
+    half = 64  # CELLS_PER_EXT_BLOB // 2
+    cells, proofs = ckzg.recover_cells_and_kzg_proofs(list(range(half)), cells[:half], ts)
+    assert refs_like_a_fresh_local(cells, fresh_list), f"recovered cells leaked: {sys.getrefcount(cells)=}"
+    assert refs_like_a_fresh_local(proofs, fresh_list), f"recovered proofs leaked: {sys.getrefcount(proofs)=}"
+
+
 ###############################################################################
 # Main Logic
 ###############################################################################
@@ -271,5 +299,7 @@ if __name__ == "__main__":
     test_compute_cells_and_kzg_proofs(ts)
     test_recover_cells_and_kzg_proofs(ts)
     test_verify_cell_kzg_proof_batch(ts)
+
+    test_no_reference_leaks(ts)
 
     print("tests passed")
