@@ -1934,6 +1934,144 @@ static void test_recover_cells_and_kzg_proofs__succeeds_random_blob(void) {
     }
 }
 
+static void test_recover_cells_and_kzg_proofs__inconsistent_superset_truncates(void) {
+    /*
+     * The consensus-specs reference construction returns a polynomial of degree at most
+     * FIELD_ELEMENTS_PER_BLOB - 1. An inconsistent set of cells (here a 65-cell superset with one
+     * corrupted cell) must therefore recover to such a polynomial, rather than interpolating over
+     * every provided cell (which yields degree FIELD_ELEMENTS_PER_EXT_BLOB - 1 and echoes the
+     * corrupted cell).
+     */
+    C_KZG_RET ret;
+    Blob blob;
+    uint64_t cell_indices[65];
+    Cell cells[CELLS_PER_EXT_BLOB];
+    KZGProof proofs[CELLS_PER_EXT_BLOB];
+    Cell partial_cells[65];
+    Cell recovered_cells[CELLS_PER_EXT_BLOB];
+    fr_t *recovered_poly = NULL;
+
+    /* Get a random blob */
+    get_rand_blob(&blob);
+
+    /* Get the cells and proofs */
+    ret = compute_cells_and_kzg_proofs(cells, proofs, &blob, &s);
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    /* Take the first 65 cells and corrupt a field element of the last one */
+    for (size_t i = 0; i < 65; i++) {
+        cell_indices[i] = i;
+        memcpy(&partial_cells[i], &cells[i], sizeof(Cell));
+    }
+    partial_cells[64].bytes[100] ^= 0x01;
+
+    /* Recover from the inconsistent superset */
+    ret = recover_cells_and_kzg_proofs(recovered_cells, NULL, cell_indices, partial_cells, 65, &s);
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    /* The corrupted cell must not be echoed into the recovered cells */
+    ASSERT_EQUALS(memcmp(&recovered_cells[64], &partial_cells[64], sizeof(Cell)) == 0, false);
+
+    /* Convert the recovered cells to lagrange form, then to monomial coefficients */
+    ret = new_fr_array(&recovered_poly, FIELD_ELEMENTS_PER_EXT_BLOB);
+    ASSERT_EQUALS(ret, C_KZG_OK);
+    for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+        for (size_t j = 0; j < FIELD_ELEMENTS_PER_CELL; j++) {
+            ret = bytes_to_bls_field(
+                &recovered_poly[i * FIELD_ELEMENTS_PER_CELL + j],
+                (const Bytes32 *)&recovered_cells[i].bytes[j * BYTES_PER_FIELD_ELEMENT]
+            );
+            ASSERT_EQUALS(ret, C_KZG_OK);
+        }
+    }
+    ret = poly_lagrange_to_monomial(
+        recovered_poly, recovered_poly, FIELD_ELEMENTS_PER_EXT_BLOB, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    /* The recovered polynomial must have degree at most FIELD_ELEMENTS_PER_BLOB - 1 */
+    for (size_t i = FIELD_ELEMENTS_PER_BLOB; i < FIELD_ELEMENTS_PER_EXT_BLOB; i++) {
+        ASSERT_EQUALS(fr_equal(&recovered_poly[i], &FR_ZERO), true);
+    }
+
+    c_kzg_free(recovered_poly);
+}
+
+static void test_recover_cells_and_kzg_proofs__inconsistent_full_set_truncates(void) {
+    /*
+     * The consensus-specs reference construction always evaluates the reconstructed polynomial,
+     * truncates it to FIELD_ELEMENTS_PER_BLOB coefficients and recomputes the cells, even when
+     * every cell is provided. A full 128-cell set with one corrupted cell must therefore recover
+     * to a polynomial of degree at most FIELD_ELEMENTS_PER_BLOB - 1, rather than echo the
+     * corrupted cell with a degree FIELD_ELEMENTS_PER_EXT_BLOB - 1 polynomial.
+     */
+    C_KZG_RET ret;
+    Blob blob;
+    uint64_t cell_indices[CELLS_PER_EXT_BLOB];
+    Cell cells[CELLS_PER_EXT_BLOB];
+    KZGProof proofs[CELLS_PER_EXT_BLOB];
+    Cell corrupted_cells[CELLS_PER_EXT_BLOB];
+    Cell recovered_cells[CELLS_PER_EXT_BLOB];
+    KZGProof recovered_proofs[CELLS_PER_EXT_BLOB];
+    fr_t *recovered_poly = NULL;
+
+    /* Get a random blob */
+    get_rand_blob(&blob);
+
+    /* Get the cells and proofs */
+    ret = compute_cells_and_kzg_proofs(cells, proofs, &blob, &s);
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    /* Provide all 128 cells with one corrupted field element */
+    for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+        cell_indices[i] = i;
+        memcpy(&corrupted_cells[i], &cells[i], sizeof(Cell));
+    }
+    corrupted_cells[64].bytes[100] ^= 0x01;
+
+    /* Recover from the inconsistent full set, including the proofs */
+    ret = recover_cells_and_kzg_proofs(
+        recovered_cells, recovered_proofs, cell_indices, corrupted_cells, CELLS_PER_EXT_BLOB, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    /* The corrupted cell must not be echoed into the recovered cells */
+    ASSERT_EQUALS(memcmp(&recovered_cells[64], &corrupted_cells[64], sizeof(Cell)) != 0, true);
+
+    /* Convert the recovered cells to lagrange form, then to monomial coefficients */
+    ret = new_fr_array(&recovered_poly, FIELD_ELEMENTS_PER_EXT_BLOB);
+    ASSERT_EQUALS(ret, C_KZG_OK);
+    for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+        for (size_t j = 0; j < FIELD_ELEMENTS_PER_CELL; j++) {
+            ret = bytes_to_bls_field(
+                &recovered_poly[i * FIELD_ELEMENTS_PER_CELL + j],
+                (const Bytes32 *)&recovered_cells[i].bytes[j * BYTES_PER_FIELD_ELEMENT]
+            );
+            ASSERT_EQUALS(ret, C_KZG_OK);
+        }
+    }
+    ret = poly_lagrange_to_monomial(
+        recovered_poly, recovered_poly, FIELD_ELEMENTS_PER_EXT_BLOB, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    /* The recovered polynomial must have degree at most FIELD_ELEMENTS_PER_BLOB - 1 */
+    for (size_t i = FIELD_ELEMENTS_PER_BLOB; i < FIELD_ELEMENTS_PER_EXT_BLOB; i++) {
+        ASSERT_EQUALS(fr_equal(&recovered_poly[i], &FR_ZERO), true);
+    }
+
+    /* Recovering a clean full set must reproduce the computed cells exactly */
+    ret = recover_cells_and_kzg_proofs(
+        recovered_cells, recovered_proofs, cell_indices, cells, CELLS_PER_EXT_BLOB, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_OK);
+    for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+        ASSERT_EQUALS(memcmp(&cells[i], &recovered_cells[i], sizeof(Cell)), 0);
+    }
+
+    c_kzg_free(recovered_poly);
+}
+
 static void test_compute_vanishing_polynomial_from_roots(void) {
     /*
      * Test case: (x - 2)(x - 3)
@@ -2366,6 +2504,8 @@ int main(void) {
     RUN(test_deduplicate_commitments__no_commitments);
     RUN(test_deduplicate_commitments__one_commitment);
     RUN(test_recover_cells_and_kzg_proofs__succeeds_random_blob);
+    RUN(test_recover_cells_and_kzg_proofs__inconsistent_superset_truncates);
+    RUN(test_recover_cells_and_kzg_proofs__inconsistent_full_set_truncates);
     RUN(test_shift_factors__succeeds);
     RUN(test_compute_vanishing_polynomial_from_roots);
     RUN(test_vanishing_polynomial_for_missing_cells);

@@ -184,6 +184,8 @@ C_KZG_RET recover_cells_and_kzg_proofs(
 ) {
     C_KZG_RET ret;
     fr_t *recovered_cells_fr = NULL;
+    fr_t *full_set_poly_monomial = NULL;
+    fr_t *full_set_poly_eval = NULL;
     g1_t *recovered_proofs_g1 = NULL;
     blst_p1_affine *recovered_proofs_affine = NULL;
 
@@ -236,13 +238,56 @@ C_KZG_RET recover_cells_and_kzg_proofs(
     }
 
     if (num_cells == CELLS_PER_EXT_BLOB) {
-        /* Nothing to recover, copy the cells */
+        /*
+         * Reconstruct the full set exactly like the consensus-specs reference construction.
+         * The reference always evaluates recover_polynomialcoeff, truncates it to
+         * FIELD_ELEMENTS_PER_BLOB coefficients, and recomputes the cells. Copying the provided
+         * cells would echo an inconsistent cell and keep a degree FIELD_ELEMENTS_PER_EXT_BLOB - 1
+         * polynomial, so bit-reverse-permute the populated evaluations, inverse-FFT them to
+         * monomial form, truncate, then forward-FFT back to the extended domain.
+         */
+        ret = new_fr_array(&full_set_poly_monomial, FIELD_ELEMENTS_PER_EXT_BLOB);
+        if (ret != C_KZG_OK) goto out;
+        ret = new_fr_array(&full_set_poly_eval, FIELD_ELEMENTS_PER_EXT_BLOB);
+        if (ret != C_KZG_OK) goto out;
+
+        /* Bit-reverse the populated evaluations into the FFT domain order */
+        ret = bit_reversal_permutation(
+            recovered_cells_fr, sizeof(fr_t), FIELD_ELEMENTS_PER_EXT_BLOB
+        );
+        if (ret != C_KZG_OK) goto out;
+
+        /* Convert the evaluations to monomial coefficients */
+        ret = fr_ifft(full_set_poly_monomial, recovered_cells_fr, FIELD_ELEMENTS_PER_EXT_BLOB, s);
+        if (ret != C_KZG_OK) goto out;
+
+        /* Truncate to FIELD_ELEMENTS_PER_BLOB coefficients, as the reference does */
+        for (size_t i = FIELD_ELEMENTS_PER_BLOB; i < FIELD_ELEMENTS_PER_EXT_BLOB; i++) {
+            full_set_poly_monomial[i] = FR_ZERO;
+        }
+
+        /* Evaluate the truncated polynomial back over the extended domain */
+        ret = fr_fft(full_set_poly_eval, full_set_poly_monomial, FIELD_ELEMENTS_PER_EXT_BLOB, s);
+        if (ret != C_KZG_OK) goto out;
+
+        /* Bit-reverse the evaluations back to natural cell order */
+        ret = bit_reversal_permutation(
+            full_set_poly_eval, sizeof(fr_t), FIELD_ELEMENTS_PER_EXT_BLOB
+        );
+        if (ret != C_KZG_OK) goto out;
+
+        /* Keep the reconstructed evaluations for the proofs path below */
+        memcpy(recovered_cells_fr, full_set_poly_eval, FIELD_ELEMENTS_PER_EXT_BLOB * sizeof(fr_t));
+
+        /* Convert the recovered data points to byte-form */
         for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
-            /*
-             * At this point, and based on our checks above, we know that all indices are in the
-             * right order. That is: cell_indices[i] == i
-             */
-            recovered_cells[i] = cells[i];
+            for (size_t j = 0; j < FIELD_ELEMENTS_PER_CELL; j++) {
+                size_t index = i * FIELD_ELEMENTS_PER_CELL + j;
+                size_t offset = j * BYTES_PER_FIELD_ELEMENT;
+                bytes_from_bls_field(
+                    (Bytes32 *)&recovered_cells[i].bytes[offset], &recovered_cells_fr[index]
+                );
+            }
         }
     } else {
         /* Perform cell recovery */
@@ -298,6 +343,8 @@ C_KZG_RET recover_cells_and_kzg_proofs(
 
 out:
     c_kzg_free(recovered_cells_fr);
+    c_kzg_free(full_set_poly_monomial);
+    c_kzg_free(full_set_poly_eval);
     c_kzg_free(recovered_proofs_g1);
     c_kzg_free(recovered_proofs_affine);
     return ret;

@@ -339,6 +339,19 @@ C_KZG_RET recover_cells(
     if (ret != C_KZG_OK) goto out;
 
     /*
+     * Truncate P(x) to FIELD_ELEMENTS_PER_BLOB coefficients, as the reference construction does.
+     *
+     * For a consistent set of cells, P(x) has degree at most FIELD_ELEMENTS_PER_BLOB - 1, so the
+     * upper coefficients are already zero and this is a no-op. For an inconsistent set of cells
+     * (e.g. a superset with one corrupted cell), the division above yields a polynomial of degree
+     * up to FIELD_ELEMENTS_PER_EXT_BLOB - 1; truncating it matches the output of the
+     * consensus-specs reference construction instead of interpolating over every provided cell.
+     */
+    for (size_t i = FIELD_ELEMENTS_PER_BLOB; i < FIELD_ELEMENTS_PER_EXT_BLOB; i++) {
+        reconstructed_poly_coeff[i] = FR_ZERO;
+    }
+
+    /*
      * After unscaling the reconstructed polynomial, we have P(x) which evaluates to our original
      * data at the roots of unity. Next, we evaluate the polynomial to get the original data.
      */
