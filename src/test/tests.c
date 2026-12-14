@@ -1934,102 +1934,75 @@ static void test_recover_cells_and_kzg_proofs__succeeds_random_blob(void) {
     }
 }
 
-static void test_compute_vanishing_polynomial_from_roots(void) {
-    /*
-     * Test case: (x - 2)(x - 3)
-     *
-     * Expected result: x^2 - 5x + 6
-     */
+static void test_recover_cells__every_erasure_count(void) {
+    Blob blob;
+    Cell cells[CELLS_PER_EXT_BLOB];
+    Cell partial[CELLS_PER_EXT_BLOB];
+    Cell recovered[CELLS_PER_EXT_BLOB];
+    uint64_t indices[CELLS_PER_EXT_BLOB];
 
-    /* Initialize array with the roots 2 and 3 */
-    fr_t roots[2];
-    fr_from_uint64(&roots[0], 2);
-    fr_from_uint64(&roots[1], 3);
-    size_t roots_len = 2;
+    get_rand_blob(&blob);
+    ASSERT_EQUALS(C_KZG_OK, compute_cells_and_kzg_proofs(cells, NULL, &blob, &s));
 
-    fr_t poly[3];
-    size_t poly_len = 3;
-
-    compute_vanishing_polynomial_from_roots(poly, &poly_len, roots, roots_len);
-
-    fr_t expected[3];
-
-    fr_from_uint64(&expected[0], 6);
-
-    /* Negate 5 */
-    fr_from_uint64(&expected[1], 5);
-    blst_fr_cneg(&expected[1], &expected[1], true);
-
-    expected[2] = FR_ONE;
-
-    ASSERT("polynomial length is 3", poly_len == 3);
-    ASSERT("coefficient 0 are equal", fr_equal(&poly[0], &expected[0]));
-    ASSERT("coefficient 1 are equal", fr_equal(&poly[1], &expected[1]));
-    ASSERT("coefficient 2 are equal", fr_equal(&poly[2], &expected[2]));
+    /* Contiguous and strided erasures exercise different FFT subtrees. */
+    for (size_t missing = 1; missing <= CELLS_PER_BLOB; missing++) {
+        for (size_t pattern = 0; pattern < 3; pattern++) {
+            size_t count = 0;
+            for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+                if (pattern == 0 && i < missing) continue;
+                if (pattern == 1 && i >= CELLS_PER_EXT_BLOB - missing) continue;
+                if (pattern == 2 && i % 2 == 0 && i / 2 < missing) continue;
+                indices[count] = i;
+                partial[count++] = cells[i];
+            }
+            ASSERT_EQUALS(CELLS_PER_EXT_BLOB - missing, count);
+            C_KZG_RET ret = recover_cells_and_kzg_proofs(
+                recovered, NULL, indices, partial, count, &s
+            );
+            ASSERT_EQUALS(C_KZG_OK, ret);
+            ASSERT_EQUALS(0, memcmp(cells, recovered, sizeof(cells)));
+        }
+    }
 }
 
-static void test_vanishing_polynomial_for_missing_cells(void) {
-    C_KZG_RET ret;
-
-    fr_t vanishing_poly[FIELD_ELEMENTS_PER_EXT_BLOB];
-    fr_t fft_result[FIELD_ELEMENTS_PER_EXT_BLOB];
-
-    /* Test case: the 0th and 1st cell are missing */
-    uint64_t missing_cell_indices[] = {0, 1};
-    size_t len_missing_cells = 2;
-
-    ret = vanishing_polynomial_for_missing_cells(
-        vanishing_poly, missing_cell_indices, len_missing_cells, &s
-    );
-
-    /* Check return status */
-    ASSERT("compute vanishing poly from cells", ret == C_KZG_OK);
-
-    /* Compute FFT of vanishing_poly */
-    fr_fft(fft_result, vanishing_poly, FIELD_ELEMENTS_PER_EXT_BLOB, &s);
+static void test_recover_cells__degree_boundary(void) {
+    fr_t input[FIELD_ELEMENTS_PER_EXT_BLOB];
+    fr_t output[FIELD_ELEMENTS_PER_EXT_BLOB];
+    uint64_t ids[CELLS_PER_EXT_BLOB];
+    const size_t n = FIELD_ELEMENTS_PER_EXT_BLOB;
 
     /*
-     * Check FFT results
-     *
-     * Let explain how we are picking the roots of unity:
-     * Focussing just on the missing cell index 0.
-     *
-     * We expect that the following roots will evaluate to zero on the vanishing polynomial we
-     * computed:
-     *
-     * s->roots_of_unity[0]
-     * s->roots_of_unity[128]
-     * s->roots_of_unity[256]
-     * ...
-     * s->roots_of_unity[8064]
-     *
-     * For every cell index, we should have `FIELD_ELEMENTS_PER_CELL` number of these roots. ie each
-     * cell index corresponds to 64 roots taken from `roots_of_unity` in the vanishing
-     * polynomial.
-     *
-     * In general, the formula is roots_of_unity[cell_index + CELLS_PER_EXT_BLOB * k] where
-     * `k` goes from 0 to FIELD_ELEMENTS_PER_CELL-1.
-     *
-     * For cell index 1, we would therefore expect the polynomial to vanish at points:
-     *
-     * s->roots_of_unity[1]
-     * s->roots_of_unity[129]
-     * s->roots_of_unity[257]
-     * ...
-     * s->roots_of_unity[8065]
-     *
-     * Sanity check:
-     * The largest cell index we can have is 127 since there are 128 cells.
-     *
-     * The last element for that cell index would have array index `127 + 128*63 = 8191`. This is
-     * correct since `roots_of_unity` has 8192 elements.
+     * Exercise every erasure count and both buffer layouts. Use the highest
+     * degree determined by the supplied evaluations, so deg(G) = n - 1.
+     * With more than half the cells present this also tests interpolation
+     * of inputs that do not correspond to a valid blob.
      */
-    for (size_t i = 0; i < FIELD_ELEMENTS_PER_EXT_BLOB; i++) {
-        if (i % CELLS_PER_EXT_BLOB == 1 || i % CELLS_PER_EXT_BLOB == 0) {
-            /* Every CELLS_PER_EXT_BLOB-th evaluation should be zero */
-            ASSERT("evaluation is zero", fr_is_zero(&fft_result[i]));
-        } else {
-            ASSERT("evaluation is not zero", !fr_is_zero(&fft_result[i]));
+    for (size_t count = CELLS_PER_BLOB; count < CELLS_PER_EXT_BLOB; count++) {
+        size_t degree = count * FIELD_ELEMENTS_PER_CELL - 1;
+        size_t used = 0;
+        for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+            if ((i * 37 + count) % CELLS_PER_EXT_BLOB < count) ids[used++] = i;
+        }
+        ASSERT_EQUALS(count, used);
+        for (size_t i = 0; i < n; i++) {
+            size_t exponent = (reverse_bits_limited(n, i) * degree) % n;
+            input[i] = s.roots_of_unity[exponent];
+        }
+        size_t next = 0;
+        for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+            if (next < count && ids[next] == i) {
+                next++;
+                continue;
+            }
+            for (size_t j = 0; j < FIELD_ELEMENTS_PER_CELL; j++) {
+                input[i * FIELD_ELEMENTS_PER_CELL + j] = FR_ONE;
+            }
+        }
+        fr_t *result = count % 2 == 0 ? input : output;
+        ASSERT_EQUALS(C_KZG_OK, recover_cells(result, ids, count, input, &s));
+        for (size_t i = 0; i < n; i++) {
+            size_t exponent = (reverse_bits_limited(n, i) * degree) % n;
+            ASSERT("recovered evaluation", fr_equal(&result[i], &s.roots_of_unity[exponent]));
         }
     }
 }
@@ -2367,8 +2340,8 @@ int main(void) {
     RUN(test_deduplicate_commitments__one_commitment);
     RUN(test_recover_cells_and_kzg_proofs__succeeds_random_blob);
     RUN(test_shift_factors__succeeds);
-    RUN(test_compute_vanishing_polynomial_from_roots);
-    RUN(test_vanishing_polynomial_for_missing_cells);
+    RUN(test_recover_cells__every_erasure_count);
+    RUN(test_recover_cells__degree_boundary);
     RUN(test_verify_cell_kzg_proof_batch__succeeds_random_blob);
 
     /*

@@ -19,183 +19,64 @@
 #include "common/fr.h"
 #include "common/utils.h"
 #include "eip7594/cell.h"
-#include "eip7594/fft.h"
-
-#include <assert.h> /* For assert */
-#include <stdlib.h> /* For NULL */
 #include <string.h> /* For memcpy */
 
-////////////////////////////////////////////////////////////////////////////////////////////////////
-// Vanishing Polynomial
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
 /**
- * Calculates the minimal polynomial that evaluates to zero for each root.
+ * Transform between bit-reversed evaluations and natural-order coefficients.
+ * Inverse DIT skips all-zero inputs, forward DIF skips unneeded outputs.
+ * Both transforms are unnormalized. Each block covers whole cells or lies
+ * within one cell, so two prefix counts suffice to decide whether to skip it.
  *
- * Uses straightforward long multiplication to calculate the product of `(x - r_i)` where `r_i` is
- * the i'th root. This results in a poly of degree roots_len.
- *
- * @param[in,out]   poly        The zero polynomial for roots, length `poly_len`
- * @param[in,out]   poly_len    The length of poly
- * @param[in]       roots       The array of roots, length `roots_len`
- * @param[in]       roots_len   The number of roots
- *
- * @remark These do not have to be roots of unity. They are roots of a polynomial.
- * @remark The `poly` array must be at least `roots_len + 1` in length.
+ * @param[in,out]   a               Full extended domain, transformed in place
+ * @param[in]       roots           Reverse roots for inverse, forward roots otherwise
+ * @param[in]       missing_prefix  Entry i counts missing cells with index below i
+ * @param[in]       inverse         True for the inverse transform
  */
-static C_KZG_RET compute_vanishing_polynomial_from_roots(
-    fr_t *poly, size_t *poly_len, const fr_t *roots, size_t roots_len
-) {
-    fr_t neg_root;
+static void recovery_fft(fr_t *a, const fr_t *roots, const size_t *missing_prefix, bool inverse) {
+    const size_t n = FIELD_ELEMENTS_PER_EXT_BLOB;
+    const size_t width = FIELD_ELEMENTS_PER_CELL;
+    for (size_t len = inverse ? 2 : n; len >= 2 && len <= n; len = inverse ? len * 2 : len / 2) {
+        size_t half = len / 2;
+        size_t stride = n / len;
+        for (size_t start = 0; start < n; start += len) {
+            size_t lo = start / width;
+            size_t hi = (start + len + width - 1) / width;
+            size_t missing = missing_prefix[hi] - missing_prefix[lo];
+            if (inverse ? missing == hi - lo : missing == 0) continue;
 
-    if (roots_len == 0) {
-        return C_KZG_BADARGS;
-    }
-
-    /* Initialize with -root[0] */
-    fr_neg(&poly[0], &roots[0]);
-
-    for (size_t i = 1; i < roots_len; i++) {
-        fr_neg(&neg_root, &roots[i]);
-
-        poly[i] = neg_root;
-        fr_add(&poly[i], &poly[i], &poly[i - 1]);
-
-        for (size_t j = i - 1; j > 0; j--) {
-            fr_mul(&poly[j], &poly[j], &neg_root);
-            fr_add(&poly[j], &poly[j], &poly[j - 1]);
-        }
-        fr_mul(&poly[0], &poly[0], &neg_root);
-    }
-
-    poly[roots_len] = FR_ONE;
-    *poly_len = roots_len + 1;
-
-    return C_KZG_OK;
-}
-
-/**
- * Computes the minimal polynomial that evaluates to zero at equally spaced chosen roots of unity in
- * the domain of size `FIELD_ELEMENTS_PER_BLOB`.
- *
- * The roots of unity are chosen based on the missing cell indices. If the i'th cell is missing,
- * then the i'th root of unity from `roots_of_unity` will be zero on the polynomial
- * computed, along with every `CELLS_PER_EXT_BLOB` spaced root of unity in the domain.
- *
- * @param[in,out]   vanishing_poly          The output vanishing polynomial
- * @param[in]       missing_cell_indices    The array of missing cell indices
- * @param[in]       len_missing_cells       The number of missing cell indices
- * @param[in]       s                       The trusted setup
- *
- * @remark If no cells are missing, recovery is trivial; we expect the caller to handle this.
- * @remark If all cells are missing, we return C_KZG_BADARGS; the algorithm has an edge case.
- */
-static C_KZG_RET vanishing_polynomial_for_missing_cells(
-    fr_t *vanishing_poly,
-    const uint64_t *missing_cell_indices,
-    size_t len_missing_cells,
-    const KZGSettings *s
-) {
-    C_KZG_RET ret;
-    fr_t *roots = NULL;
-    fr_t *short_vanishing_poly = NULL;
-    size_t short_vanishing_poly_len = 0;
-
-    /* Return early if none or all of the cells are missing */
-    if (len_missing_cells == 0 || len_missing_cells >= CELLS_PER_EXT_BLOB) {
-        ret = C_KZG_BADARGS;
-        goto out;
-    }
-
-    /* Allocate arrays */
-    ret = new_fr_array(&roots, len_missing_cells);
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&short_vanishing_poly, (len_missing_cells + 1));
-    if (ret != C_KZG_OK) goto out;
-
-    /*
-     * For each missing cell index, choose the corresponding root of unity from the subgroup of
-     * size `CELLS_PER_EXT_BLOB`.
-     *
-     * In other words, if the missing index is `i`, then we add \omega^i to the roots array, where
-     * \omega is a primitive `CELLS_PER_EXT_BLOB` root of unity.
-     */
-    size_t stride = FIELD_ELEMENTS_PER_EXT_BLOB / CELLS_PER_EXT_BLOB;
-    for (size_t i = 0; i < len_missing_cells; i++) {
-        roots[i] = s->roots_of_unity[missing_cell_indices[i] * stride];
-    }
-
-    /* Compute the polynomial that evaluates to zero on the roots */
-    ret = compute_vanishing_polynomial_from_roots(
-        short_vanishing_poly, &short_vanishing_poly_len, roots, len_missing_cells
-    );
-    if (ret != C_KZG_OK) goto out;
-
-    /* Zero out all the coefficients of the output poly */
-    for (size_t i = 0; i < FIELD_ELEMENTS_PER_EXT_BLOB; i++) {
-        vanishing_poly[i] = FR_ZERO;
-    }
-
-    /*
-     * For each root \omega^i in `short_vanishing_poly`, we compute a polynomial that has roots at
-     *
-     *  H = {
-     *      \omega^i * \gamma^0,
-     *      \omega^i * \gamma^1,
-     *      ...,
-     *      \omega^i * \gamma^{FIELD_ELEMENTS_PER_CELL-1}
-     *  }
-     *
-     * where \gamma is a primitive `FIELD_ELEMENTS_PER_EXT_BLOB`-th root of unity.
-     *
-     * This is done by shifting the degree of all coefficients in `short_vanishing_poly` up by
-     * `FIELD_ELEMENTS_PER_CELL` amount.
-     */
-    for (size_t i = 0; i < short_vanishing_poly_len; i++) {
-        vanishing_poly[i * FIELD_ELEMENTS_PER_CELL] = short_vanishing_poly[i];
-    }
-
-out:
-    c_kzg_free(roots);
-    c_kzg_free(short_vanishing_poly);
-    return ret;
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
-// Cell Recovery
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
-/**
- * Helper function to check if a uint64 value is in an array.
- *
- * @param[in]   arr         The array
- * @param[in]   arr_size    The size of the array
- * @param[in]   value       The value we want to search
- *
- * @return True if the value is in the array, otherwise false.
- */
-static bool is_in_array(const uint64_t *arr, size_t arr_size, uint64_t value) {
-    for (size_t i = 0; i < arr_size; i++) {
-        if (arr[i] == value) {
-            return true;
+            for (size_t j = 0; j < half; j++) {
+                fr_t *u = &a[start + j];
+                fr_t *v = &a[start + j + half];
+                const fr_t *w = &roots[j * stride];
+                fr_t x = *u;
+                if (inverse && j != 0) fr_mul(v, v, w);
+                fr_add(u, &x, v);
+                fr_sub(v, &x, v);
+                if (!inverse && j != 0) fr_mul(v, v, w);
+            }
         }
     }
-    return false;
 }
 
 /**
- * Given a set of cells with up to half the entries missing, return the reconstructed
- * original. Assumes that the inverse FFT of the original data has the upper half of its values
- * equal to zero.
+ * Recover missing cells in bit-reversed order. Use identical or disjoint buffers.
+ * For cell i all points x share z_i = x^width. Let
  *
- * @param[out]  reconstructed_data_out  Array of size FIELD_ELEMENTS_PER_EXT_BLOB to recover cells
- * @param[in]   cell_indices            An array with the available cell indices, length `num_cells`
- * @param[in]   num_cells               The size of the `cell_indices` array
- * @param[in]   cells                   An array of size FIELD_ELEMENTS_PER_EXT_BLOB with the cells
+ *   Z(X) = product over missing i of (X^width - z_i).
+ *
+ * Interpolate G of degree < n from the known values times Z and zero elsewhere.
+ * Z divides G since all its roots are distinct and G vanishes at each one.
+ * For valid input G = P Z since deg(P Z) < n. Even for inconsistent inputs,
+ * G/Z is the same interpolant obtained by division over a coset.
+ *
+ * At a missing point, (G/Z)(x) = x G'(x) / (x Z'(x)). The denominator
+ * is constant within each cell, so we only need one batch inversion.
+ *
+ * @param[out]  reconstructed_data_out  Full extended domain in cell order
+ * @param[in]   cell_indices            Indices of the available cells
+ * @param[in]   num_cells               Number of available cells, at least half and less than all
+ * @param[in]   cells                   Full domain with available cells at their original offsets
  * @param[in]   s                       The trusted setup
- *
- * @remark `reconstructed_data_out` and `cells` can point to the same memory.
- * @remark The array `cells` must be in the correct order (according to cell_indices).
  */
 C_KZG_RET recover_cells(
     fr_t *reconstructed_data_out,
@@ -204,162 +85,79 @@ C_KZG_RET recover_cells(
     fr_t *cells,
     const KZGSettings *s
 ) {
-    C_KZG_RET ret;
-    uint64_t *missing_cell_indices = NULL;
-    fr_t *vanishing_poly_eval = NULL;
-    fr_t *vanishing_poly_coeff = NULL;
-    fr_t *extended_evaluation_times_zero = NULL;
-    fr_t *extended_evaluation_times_zero_coeffs = NULL;
-    fr_t *extended_evaluations_over_coset = NULL;
-    fr_t *vanishing_poly_over_coset = NULL;
-    fr_t *reconstructed_poly_coeff = NULL;
-    fr_t *cells_brp = NULL;
+    const size_t n = FIELD_ELEMENTS_PER_EXT_BLOB;
+    const size_t width = FIELD_ELEMENTS_PER_CELL;
+    bool known[CELLS_PER_EXT_BLOB] = {false};
+    size_t prefix[CELLS_PER_EXT_BLOB + 1] = {0};
+    fr_t z[CELLS_PER_EXT_BLOB];
+    fr_t divisor[CELLS_PER_EXT_BLOB];
+    fr_t prior[CELLS_PER_EXT_BLOB];
+    fr_t product = FR_ONE;
+    fr_t normalization;
+    fr_t *g = NULL;
 
-    /* Allocate space for arrays */
-    ret = c_kzg_calloc(
-        (void **)&missing_cell_indices, FIELD_ELEMENTS_PER_EXT_BLOB, sizeof(uint64_t)
-    );
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&vanishing_poly_eval, FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&vanishing_poly_coeff, FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&extended_evaluation_times_zero, FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&extended_evaluation_times_zero_coeffs, FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&extended_evaluations_over_coset, FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&vanishing_poly_over_coset, FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&reconstructed_poly_coeff, FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-    ret = new_fr_array(&cells_brp, FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-
-    /* Bit-reverse the data points, stored in new array */
-    memcpy(cells_brp, cells, FIELD_ELEMENTS_PER_EXT_BLOB * sizeof(fr_t));
-    ret = bit_reversal_permutation(cells_brp, sizeof(fr_t), FIELD_ELEMENTS_PER_EXT_BLOB);
-    if (ret != C_KZG_OK) goto out;
-
-    /* Identify missing cells */
-    size_t len_missing = 0;
+    if (num_cells < CELLS_PER_BLOB || num_cells >= CELLS_PER_EXT_BLOB) return C_KZG_BADARGS;
+    for (size_t i = 0; i < num_cells; i++) {
+        uint64_t id = cell_indices[i];
+        if (id >= CELLS_PER_EXT_BLOB || known[id]) return C_KZG_BADARGS;
+        known[id] = true;
+    }
     for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
-        /* Iterate over each cell index and check if we have received it */
-        if (!is_in_array(cell_indices, num_cells, i)) {
-            /* If the cell is missing, bit reverse the index and add it to the missing array */
-            uint64_t brp_i = reverse_bits_limited(CELLS_PER_EXT_BLOB, i);
-            missing_cell_indices[len_missing++] = brp_i;
+        /* Raising a cell point to width removes the within-cell part of its exponent. */
+        z[i] = s->roots_of_unity[width * reverse_bits_limited(CELLS_PER_EXT_BLOB, i)];
+        prefix[i + 1] = prefix[i] + !known[i];
+    }
+
+    /* new_fr_array zeroes the missing entries. */
+    C_KZG_RET ret = new_fr_array(&g, n);
+    if (ret != C_KZG_OK) return ret;
+    fr_from_uint64(&normalization, n * width);
+    for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+        fr_t weight = FR_ONE;
+        for (size_t j = 0; j < CELLS_PER_EXT_BLOB; j++) {
+            if (known[j] || i == j) continue;
+            fr_t diff;
+            fr_sub(&diff, &z[i], &z[j]);
+            fr_mul(&weight, &weight, &diff);
+        }
+        if (known[i]) {
+            size_t offset = i * width;
+            if (reconstructed_data_out != cells) {
+                memcpy(&reconstructed_data_out[offset], &cells[offset], width * sizeof(fr_t));
+            }
+            for (size_t j = offset; j < offset + width; j++) {
+                fr_mul(&g[j], &cells[j], &weight);
+            }
+        } else {
+            /* n x Z'(x) = n width z_i product_{missing j != i} (z_i - z_j). */
+            fr_mul(&divisor[i], &weight, &z[i]);
+            fr_mul(&divisor[i], &divisor[i], &normalization);
+            prior[i] = product;
+            fr_mul(&product, &product, &divisor[i]);
         }
     }
 
-    /*
-     * Check that we have enough cells to recover.
-     * Concretely, we need to have at least CELLS_PER_BLOB many cells.
-     */
-    assert(CELLS_PER_EXT_BLOB - len_missing >= CELLS_PER_BLOB);
+    /* Multiplying coefficient k by k gives the coefficients of X G'(X). */
+    recovery_fft(g, s->reverse_roots_of_unity, prefix, true);
+    fr_t k = FR_ZERO;
+    for (size_t i = 0; i < n; i++) {
+        fr_mul(&g[i], &g[i], &k);
+        fr_add(&k, &k, &FR_ONE);
+    }
+    recovery_fft(g, s->roots_of_unity, prefix, false);
 
-    /*
-     * Compute Z(x) in monomial form.
-     * Z(x) is the polynomial which vanishes on all of the evaluations which are missing.
-     */
-    ret = vanishing_polynomial_for_missing_cells(
-        vanishing_poly_coeff, missing_cell_indices, len_missing, s
-    );
-    if (ret != C_KZG_OK) goto out;
-
-    /* Convert Z(x) to evaluation form */
-    ret = fr_fft(vanishing_poly_eval, vanishing_poly_coeff, FIELD_ELEMENTS_PER_EXT_BLOB, s);
-    if (ret != C_KZG_OK) goto out;
-
-    /*
-     * Compute (E*Z)(x) = E(x) * Z(x) in evaluation form over the FFT domain.
-     *
-     * Note: over the FFT domain, the polynomials (E*Z)(x) and (P*Z)(x) agree, where
-     * P(x) is the polynomial we want to reconstruct (degree FIELD_ELEMENTS_PER_BLOB - 1).
-     */
-    for (size_t i = 0; i < FIELD_ELEMENTS_PER_EXT_BLOB; i++) {
-        fr_mul(&extended_evaluation_times_zero[i], &cells_brp[i], &vanishing_poly_eval[i]);
+    /* Undo the unnormalized inverse FFT together with the derivative scaling. */
+    fr_inv(&product, &product);
+    for (size_t i = CELLS_PER_EXT_BLOB; i-- > 0;) {
+        if (known[i]) continue;
+        fr_t inv;
+        fr_mul(&inv, &prior[i], &product);
+        fr_mul(&product, &product, &divisor[i]);
+        for (size_t j = i * width; j < (i + 1) * width; j++) {
+            fr_mul(&reconstructed_data_out[j], &g[j], &inv);
+        }
     }
 
-    /*
-     * Convert (E*Z)(x) to monomial form.
-     *
-     * We know that (E*Z)(x) and (P*Z)(x) agree over the FFT domain,
-     * and we know that (P*Z)(x) has degree at most FIELD_ELEMENTS_PER_EXT_BLOB - 1.
-     * Thus, an inverse FFT of the evaluations of (E*Z)(x) (= evaluations of (P*Z)(x))
-     * yields the coefficient form of (P*Z)(x).
-     */
-    ret = fr_ifft(
-        extended_evaluation_times_zero_coeffs,
-        extended_evaluation_times_zero,
-        FIELD_ELEMENTS_PER_EXT_BLOB,
-        s
-    );
-    if (ret != C_KZG_OK) goto out;
-
-    /*
-     * Next step is to divide the polynomial (P*Z)(x) by polynomial Z(x) to get P(x).
-     * We do this in evaluation form over a coset of the FFT domain to avoid division by 0.
-     *
-     * Convert (P*Z)(x) to evaluation form over a coset of the FFT domain.
-     */
-    ret = coset_fft(
-        extended_evaluations_over_coset,
-        extended_evaluation_times_zero_coeffs,
-        FIELD_ELEMENTS_PER_EXT_BLOB,
-        s
-    );
-    if (ret != C_KZG_OK) goto out;
-
-    /* Convert Z(x) to evaluation form over a coset of the FFT domain */
-    ret = coset_fft(
-        vanishing_poly_over_coset, vanishing_poly_coeff, FIELD_ELEMENTS_PER_EXT_BLOB, s
-    );
-    if (ret != C_KZG_OK) goto out;
-
-    /* Compute P(x) = (P*Z)(x) / Z(x) in evaluation form over a coset of the FFT domain */
-    for (size_t i = 0; i < FIELD_ELEMENTS_PER_EXT_BLOB; i++) {
-        fr_div(
-            &extended_evaluations_over_coset[i],
-            &extended_evaluations_over_coset[i],
-            &vanishing_poly_over_coset[i]
-        );
-    }
-
-    /*
-     * Note: After the above polynomial division, extended_evaluations_over_coset is the same
-     * polynomial as reconstructed_poly_over_coset in the spec.
-     */
-
-    /* Convert P(x) to coefficient form */
-    ret = coset_ifft(
-        reconstructed_poly_coeff, extended_evaluations_over_coset, FIELD_ELEMENTS_PER_EXT_BLOB, s
-    );
-    if (ret != C_KZG_OK) goto out;
-
-    /*
-     * After unscaling the reconstructed polynomial, we have P(x) which evaluates to our original
-     * data at the roots of unity. Next, we evaluate the polynomial to get the original data.
-     */
-    ret = fr_fft(reconstructed_data_out, reconstructed_poly_coeff, FIELD_ELEMENTS_PER_EXT_BLOB, s);
-    if (ret != C_KZG_OK) goto out;
-
-    /* Bit-reverse the recovered data points */
-    ret = bit_reversal_permutation(
-        reconstructed_data_out, sizeof(fr_t), FIELD_ELEMENTS_PER_EXT_BLOB
-    );
-    if (ret != C_KZG_OK) goto out;
-
-out:
-    c_kzg_free(missing_cell_indices);
-    c_kzg_free(vanishing_poly_eval);
-    c_kzg_free(extended_evaluation_times_zero);
-    c_kzg_free(extended_evaluation_times_zero_coeffs);
-    c_kzg_free(extended_evaluations_over_coset);
-    c_kzg_free(vanishing_poly_over_coset);
-    c_kzg_free(reconstructed_poly_coeff);
-    c_kzg_free(vanishing_poly_coeff);
-    c_kzg_free(cells_brp);
-    return ret;
+    c_kzg_free(g);
+    return C_KZG_OK;
 }
