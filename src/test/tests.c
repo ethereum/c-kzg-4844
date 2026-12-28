@@ -121,6 +121,68 @@ static void eval_extended_poly(fr_t *out, fr_t *poly_coefficients, fr_t *x) {
     }
 }
 
+/**
+ * Get a valid set of cells, with strictly ascending indices, from a random blob.
+ *
+ * @param[out]  cells           The first `num_cells` cells of a random blob
+ * @param[out]  cell_indices    The indices of those cells, which are `0..num_cells`
+ * @param[in]   num_cells       The number of cells to return, at most `CELLS_PER_EXT_BLOB`
+ */
+static void get_rand_cells_and_indices(Cell *cells, uint64_t *cell_indices, size_t num_cells) {
+    C_KZG_RET ret;
+    Blob blob;
+    Cell all_cells[CELLS_PER_EXT_BLOB];
+
+    get_rand_blob(&blob);
+    ret = compute_cells_and_kzg_proofs(all_cells, NULL, &blob, &s);
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    for (size_t i = 0; i < num_cells; i++) {
+        cell_indices[i] = i;
+        memcpy(&cells[i], &all_cells[i], sizeof(Cell));
+    }
+}
+
+/** The path of the temporary trusted setup file written by the tests below. */
+#define TEMP_SETUP_PATH "temp_trusted_setup.txt"
+
+/**
+ * Write a trusted setup file that stops short and try to load it.
+ *
+ * The file contains `counts` verbatim, then `num_hex_bytes` zero bytes in hexadecimal, and nothing
+ * else. That lets a test end the file before the bytes the loader expects to find next. The
+ * temporary file is removed before returning.
+ *
+ * @param[out]  out             The settings to load into
+ * @param[in]   counts          The start of the file, which holds the two point counts
+ * @param[in]   num_hex_bytes   The number of zero bytes to write after the counts
+ */
+static C_KZG_RET load_partial_trusted_setup_file(
+    KZGSettings *out, const char *counts, size_t num_hex_bytes
+) {
+    C_KZG_RET ret;
+    FILE *fp;
+
+    /* Write the partial file */
+    fp = fopen(TEMP_SETUP_PATH, "w");
+    assert(fp != NULL);
+    fputs(counts, fp);
+    for (size_t i = 0; i < num_hex_bytes; i++) {
+        fputs("00", fp);
+    }
+    fclose(fp);
+
+    /* Try to load it */
+    fp = fopen(TEMP_SETUP_PATH, "r");
+    assert(fp != NULL);
+    ret = load_trusted_setup_file(out, fp, 0);
+    fclose(fp);
+
+    remove(TEMP_SETUP_PATH);
+
+    return ret;
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Tests for memory allocation functions
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1681,6 +1743,17 @@ static void test_expand_root_of_unity__fails_wrong_root_of_unity(void) {
     ASSERT_EQUALS(ret, C_KZG_BADARGS);
 }
 
+static void test_expand_root_of_unity__fails_width_less_than_two(void) {
+    C_KZG_RET ret;
+    fr_t roots[257], root_of_unity;
+
+    blst_fr_from_uint64(&root_of_unity, root_of_unity_parts_8);
+
+    /* The function writes out[0] and out[1], so the width must be at least two */
+    ret = expand_root_of_unity(roots, &root_of_unity, 1);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Tests for reconstruction
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1758,6 +1831,72 @@ static void test_coset_fft(void) {
         bool ok = fr_equal(&poly_coeff[i], &recovered_poly_coeff[i]);
         ASSERT_EQUALS(ok, true);
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Tests for FFT length validation
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * The four FFT entry points each require the length to be a power of two that is no larger than
+ * the extended blob. A rejected length returns before the input and output arrays are touched, so
+ * these tests pass null pointers for them, like test_bit_reversal_permutation__n_is_zero() does.
+ */
+
+static void test_fr_fft__fails_not_power_of_two(void) {
+    C_KZG_RET ret;
+
+    ret = fr_fft(NULL, NULL, 3, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_fr_fft__fails_length_too_large(void) {
+    C_KZG_RET ret;
+
+    ret = fr_fft(NULL, NULL, FIELD_ELEMENTS_PER_EXT_BLOB * 2, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_fr_ifft__fails_not_power_of_two(void) {
+    C_KZG_RET ret;
+
+    ret = fr_ifft(NULL, NULL, 3, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_fr_ifft__fails_length_too_large(void) {
+    C_KZG_RET ret;
+
+    ret = fr_ifft(NULL, NULL, FIELD_ELEMENTS_PER_EXT_BLOB * 2, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_g1_fft__fails_not_power_of_two(void) {
+    C_KZG_RET ret;
+
+    ret = g1_fft(NULL, NULL, 3, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_g1_fft__fails_length_too_large(void) {
+    C_KZG_RET ret;
+
+    ret = g1_fft(NULL, NULL, FIELD_ELEMENTS_PER_EXT_BLOB * 2, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_g1_ifft_unscaled__fails_not_power_of_two(void) {
+    C_KZG_RET ret;
+
+    ret = g1_ifft_unscaled(NULL, NULL, 3, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_g1_ifft_unscaled__fails_length_too_large(void) {
+    C_KZG_RET ret;
+
+    ret = g1_ifft_unscaled(NULL, NULL, FIELD_ELEMENTS_PER_EXT_BLOB * 2, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1891,6 +2030,21 @@ static void test_shift_factors__succeeds(void) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+// Tests for compute_cells_and_kzg_proofs
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+static void test_compute_cells_and_kzg_proofs__fails_cells_and_proofs_both_null(void) {
+    C_KZG_RET ret;
+    Blob blob;
+
+    get_rand_blob(&blob);
+
+    /* Either output may be null on its own, but not both */
+    ret = compute_cells_and_kzg_proofs(NULL, NULL, &blob, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 // Tests for recover_cells_and_kzg_proofs
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -1934,6 +2088,106 @@ static void test_recover_cells_and_kzg_proofs__succeeds_random_blob(void) {
     }
 }
 
+static void test_recover_cells_and_kzg_proofs__fails_too_many_cells(void) {
+    C_KZG_RET ret;
+    const size_t num_cells = CELLS_PER_EXT_BLOB + 1;
+    uint64_t cell_indices[CELLS_PER_EXT_BLOB + 1];
+    Cell cells[CELLS_PER_EXT_BLOB + 1];
+    Cell recovered_cells[CELLS_PER_EXT_BLOB];
+    KZGProof recovered_proofs[CELLS_PER_EXT_BLOB];
+
+    /*
+     * There is no valid input with more cells than a blob has. The count is checked before the
+     * indices and the cells, so neither of those arrays is read here.
+     */
+    memset(cells, 0, sizeof(cells));
+    for (size_t i = 0; i < num_cells; i++) {
+        cell_indices[i] = i;
+    }
+
+    ret = recover_cells_and_kzg_proofs(
+        recovered_cells, recovered_proofs, cell_indices, cells, num_cells, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_recover_cells_and_kzg_proofs__fails_too_few_cells(void) {
+    C_KZG_RET ret;
+    const size_t num_cells = CELLS_PER_BLOB - 1;
+    uint64_t cell_indices[CELLS_PER_BLOB];
+    Cell cells[CELLS_PER_BLOB];
+    Cell recovered_cells[CELLS_PER_EXT_BLOB];
+    KZGProof recovered_proofs[CELLS_PER_EXT_BLOB];
+
+    /* These cells are valid, there are just not enough of them to recover with */
+    get_rand_cells_and_indices(cells, cell_indices, num_cells);
+
+    ret = recover_cells_and_kzg_proofs(
+        recovered_cells, recovered_proofs, cell_indices, cells, num_cells, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_recover_cells_and_kzg_proofs__fails_cell_index_out_of_range(void) {
+    C_KZG_RET ret;
+    const size_t num_cells = CELLS_PER_BLOB;
+    uint64_t cell_indices[CELLS_PER_BLOB];
+    Cell cells[CELLS_PER_BLOB];
+    Cell recovered_cells[CELLS_PER_EXT_BLOB];
+    KZGProof recovered_proofs[CELLS_PER_EXT_BLOB];
+
+    get_rand_cells_and_indices(cells, cell_indices, num_cells);
+
+    /* The largest valid index is CELLS_PER_EXT_BLOB - 1 */
+    cell_indices[num_cells - 1] = CELLS_PER_EXT_BLOB;
+
+    ret = recover_cells_and_kzg_proofs(
+        recovered_cells, recovered_proofs, cell_indices, cells, num_cells, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_recover_cells_and_kzg_proofs__fails_duplicate_cell_indices(void) {
+    C_KZG_RET ret;
+    const size_t num_cells = CELLS_PER_BLOB;
+    uint64_t cell_indices[CELLS_PER_BLOB];
+    Cell cells[CELLS_PER_BLOB];
+    Cell recovered_cells[CELLS_PER_EXT_BLOB];
+    KZGProof recovered_proofs[CELLS_PER_EXT_BLOB];
+
+    get_rand_cells_and_indices(cells, cell_indices, num_cells);
+
+    /* The indices must be strictly ascending, so a repeat is not allowed */
+    cell_indices[1] = cell_indices[0];
+
+    ret = recover_cells_and_kzg_proofs(
+        recovered_cells, recovered_proofs, cell_indices, cells, num_cells, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_recover_cells_and_kzg_proofs__fails_unsorted_cell_indices(void) {
+    C_KZG_RET ret;
+    uint64_t swapped;
+    const size_t num_cells = CELLS_PER_BLOB;
+    uint64_t cell_indices[CELLS_PER_BLOB];
+    Cell cells[CELLS_PER_BLOB];
+    Cell recovered_cells[CELLS_PER_EXT_BLOB];
+    KZGProof recovered_proofs[CELLS_PER_EXT_BLOB];
+
+    get_rand_cells_and_indices(cells, cell_indices, num_cells);
+
+    /* Swap the first two indices so that they descend */
+    swapped = cell_indices[0];
+    cell_indices[0] = cell_indices[1];
+    cell_indices[1] = swapped;
+
+    ret = recover_cells_and_kzg_proofs(
+        recovered_cells, recovered_proofs, cell_indices, cells, num_cells, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
 static void test_compute_vanishing_polynomial_from_roots(void) {
     /*
      * Test case: (x - 2)(x - 3)
@@ -1966,6 +2220,16 @@ static void test_compute_vanishing_polynomial_from_roots(void) {
     ASSERT("coefficient 0 are equal", fr_equal(&poly[0], &expected[0]));
     ASSERT("coefficient 1 are equal", fr_equal(&poly[1], &expected[1]));
     ASSERT("coefficient 2 are equal", fr_equal(&poly[2], &expected[2]));
+}
+
+static void test_compute_vanishing_polynomial_from_roots__fails_no_roots(void) {
+    C_KZG_RET ret;
+    fr_t poly[1];
+    size_t poly_len = 1;
+
+    /* The function starts from roots[0], so it needs at least one root */
+    ret = compute_vanishing_polynomial_from_roots(poly, &poly_len, NULL, 0);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
 }
 
 static void test_vanishing_polynomial_for_missing_cells(void) {
@@ -2034,6 +2298,31 @@ static void test_vanishing_polynomial_for_missing_cells(void) {
     }
 }
 
+static void test_vanishing_polynomial_for_missing_cells__fails_no_missing_cells(void) {
+    C_KZG_RET ret;
+    fr_t vanishing_poly[FIELD_ELEMENTS_PER_EXT_BLOB];
+
+    /* Recovery is trivial when nothing is missing; we expect the caller to handle that */
+    ret = vanishing_polynomial_for_missing_cells(vanishing_poly, NULL, 0, &s);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_vanishing_polynomial_for_missing_cells__fails_all_cells_missing(void) {
+    C_KZG_RET ret;
+    fr_t vanishing_poly[FIELD_ELEMENTS_PER_EXT_BLOB];
+    uint64_t missing_cell_indices[CELLS_PER_EXT_BLOB];
+
+    for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+        missing_cell_indices[i] = i;
+    }
+
+    /* The algorithm has an edge case when every cell is missing */
+    ret = vanishing_polynomial_for_missing_cells(
+        vanishing_poly, missing_cell_indices, CELLS_PER_EXT_BLOB, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Tests for verify_cell_kzg_proof_batch
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -2070,6 +2359,197 @@ static void test_verify_cell_kzg_proof_batch__succeeds_random_blob(void) {
         &ok, commitments, cell_indices, cells, proofs, CELLS_PER_EXT_BLOB, &s
     );
     ASSERT_EQUALS(ret, C_KZG_OK);
+}
+
+static void test_verify_cell_kzg_proof_batch__fails_cell_index_out_of_range(void) {
+    C_KZG_RET ret;
+    bool ok;
+    Blob blob;
+    KZGCommitment commitment;
+    Bytes48 commitments[CELLS_PER_EXT_BLOB];
+    uint64_t cell_indices[CELLS_PER_EXT_BLOB];
+    Cell cells[CELLS_PER_EXT_BLOB];
+    KZGProof proofs[CELLS_PER_EXT_BLOB];
+
+    /* Get a random blob */
+    get_rand_blob(&blob);
+
+    /* Get the commitment to the blob */
+    ret = blob_to_kzg_commitment(&commitment, &blob, &s);
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    /* Compute cells and proofs */
+    ret = compute_cells_and_kzg_proofs(cells, proofs, &blob, &s);
+    ASSERT_EQUALS(ret, C_KZG_OK);
+
+    /* Initialize list of commitments & cell indices */
+    for (size_t i = 0; i < CELLS_PER_EXT_BLOB; i++) {
+        memcpy(commitments[i].bytes, &commitment, BYTES_PER_COMMITMENT);
+        cell_indices[i] = i;
+    }
+
+    /* The largest valid column index is CELLS_PER_EXT_BLOB - 1 */
+    cell_indices[CELLS_PER_EXT_BLOB - 1] = CELLS_PER_EXT_BLOB;
+
+    /* Everything else is valid, so only the column index is wrong */
+    ret = verify_cell_kzg_proof_batch(
+        &ok, commitments, cell_indices, cells, proofs, CELLS_PER_EXT_BLOB, &s
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Tests for is_trusted_setup_in_lagrange_form
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+static void test_is_trusted_setup_in_lagrange_form__fails_too_few_g1_points(void) {
+    C_KZG_RET ret;
+
+    /* The check reads index one of each array, so it needs two of each point */
+    ret = is_trusted_setup_in_lagrange_form(&s, 1, NUM_G2_POINTS);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_is_trusted_setup_in_lagrange_form__fails_too_few_g2_points(void) {
+    C_KZG_RET ret;
+
+    ret = is_trusted_setup_in_lagrange_form(&s, NUM_G1_POINTS, 1);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Tests for load_trusted_setup
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * The trusted setup is supplied by whoever runs the library, not by an untrusted peer, so these
+ * tests cover the loader's argument contract and make no claim about a security boundary. A
+ * rejected length or precompute value returns before the byte arrays are read, so these tests pass
+ * null pointers for them.
+ */
+
+static void test_load_trusted_setup__fails_precompute_too_large(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    /* It seems that blst limits the input to 15 */
+    ret = load_trusted_setup(
+        &settings,
+        NULL,
+        NUM_G1_POINTS * BYTES_PER_G1,
+        NULL,
+        NUM_G1_POINTS * BYTES_PER_G1,
+        NULL,
+        NUM_G2_POINTS * BYTES_PER_G2,
+        16
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_load_trusted_setup__fails_wrong_g1_monomial_length(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    ret = load_trusted_setup(
+        &settings,
+        NULL,
+        NUM_G1_POINTS * BYTES_PER_G1 - 1,
+        NULL,
+        NUM_G1_POINTS * BYTES_PER_G1,
+        NULL,
+        NUM_G2_POINTS * BYTES_PER_G2,
+        0
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_load_trusted_setup__fails_wrong_g1_lagrange_length(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    ret = load_trusted_setup(
+        &settings,
+        NULL,
+        NUM_G1_POINTS * BYTES_PER_G1,
+        NULL,
+        NUM_G1_POINTS * BYTES_PER_G1 - 1,
+        NULL,
+        NUM_G2_POINTS * BYTES_PER_G2,
+        0
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_load_trusted_setup__fails_wrong_g2_monomial_length(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    ret = load_trusted_setup(
+        &settings,
+        NULL,
+        NUM_G1_POINTS * BYTES_PER_G1,
+        NULL,
+        NUM_G1_POINTS * BYTES_PER_G1,
+        NULL,
+        NUM_G2_POINTS * BYTES_PER_G2 - 1,
+        0
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Tests for load_trusted_setup_file
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * These tests write a trusted setup file that ends early or states the wrong counts. As above, the
+ * file comes from whoever runs the library, so this is about the file format and not about a
+ * security boundary.
+ */
+
+static void test_load_trusted_setup_file__fails_wrong_g1_count(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    ret = load_partial_trusted_setup_file(&settings, "4095\n65\n", 0);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_load_trusted_setup_file__fails_wrong_g2_count(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    ret = load_partial_trusted_setup_file(&settings, "4096\n64\n", 0);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_load_trusted_setup_file__fails_truncated_g1_lagrange(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    /* The counts are right, but the G1 Lagrange points are missing */
+    ret = load_partial_trusted_setup_file(&settings, "4096\n65\n", 0);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_load_trusted_setup_file__fails_truncated_g2_monomial(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    /* The file ends after the G1 Lagrange points */
+    ret = load_partial_trusted_setup_file(&settings, "4096\n65\n", NUM_G1_POINTS * BYTES_PER_G1);
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
+}
+
+static void test_load_trusted_setup_file__fails_truncated_g1_monomial(void) {
+    C_KZG_RET ret;
+    KZGSettings settings;
+
+    /* The file ends after the G2 points, before the G1 monomial points */
+    ret = load_partial_trusted_setup_file(
+        &settings, "4096\n65\n", NUM_G1_POINTS * BYTES_PER_G1 + NUM_G2_POINTS * BYTES_PER_G2
+    );
+    ASSERT_EQUALS(ret, C_KZG_BADARGS);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -2358,18 +2838,48 @@ int main(void) {
     RUN(test_expand_root_of_unity__succeeds_with_root);
     RUN(test_expand_root_of_unity__fails_not_root_of_unity);
     RUN(test_expand_root_of_unity__fails_wrong_root_of_unity);
+    RUN(test_expand_root_of_unity__fails_width_less_than_two);
     RUN(test_fft);
     RUN(test_coset_fft);
+    RUN(test_fr_fft__fails_not_power_of_two);
+    RUN(test_fr_fft__fails_length_too_large);
+    RUN(test_fr_ifft__fails_not_power_of_two);
+    RUN(test_fr_ifft__fails_length_too_large);
+    RUN(test_g1_fft__fails_not_power_of_two);
+    RUN(test_g1_fft__fails_length_too_large);
+    RUN(test_g1_ifft_unscaled__fails_not_power_of_two);
+    RUN(test_g1_ifft_unscaled__fails_length_too_large);
     RUN(test_deduplicate_commitments__one_duplicate);
     RUN(test_deduplicate_commitments__no_duplicates);
     RUN(test_deduplicate_commitments__all_duplicates);
     RUN(test_deduplicate_commitments__no_commitments);
     RUN(test_deduplicate_commitments__one_commitment);
+    RUN(test_compute_cells_and_kzg_proofs__fails_cells_and_proofs_both_null);
     RUN(test_recover_cells_and_kzg_proofs__succeeds_random_blob);
+    RUN(test_recover_cells_and_kzg_proofs__fails_too_many_cells);
+    RUN(test_recover_cells_and_kzg_proofs__fails_too_few_cells);
+    RUN(test_recover_cells_and_kzg_proofs__fails_cell_index_out_of_range);
+    RUN(test_recover_cells_and_kzg_proofs__fails_duplicate_cell_indices);
+    RUN(test_recover_cells_and_kzg_proofs__fails_unsorted_cell_indices);
     RUN(test_shift_factors__succeeds);
     RUN(test_compute_vanishing_polynomial_from_roots);
+    RUN(test_compute_vanishing_polynomial_from_roots__fails_no_roots);
     RUN(test_vanishing_polynomial_for_missing_cells);
+    RUN(test_vanishing_polynomial_for_missing_cells__fails_no_missing_cells);
+    RUN(test_vanishing_polynomial_for_missing_cells__fails_all_cells_missing);
     RUN(test_verify_cell_kzg_proof_batch__succeeds_random_blob);
+    RUN(test_verify_cell_kzg_proof_batch__fails_cell_index_out_of_range);
+    RUN(test_is_trusted_setup_in_lagrange_form__fails_too_few_g1_points);
+    RUN(test_is_trusted_setup_in_lagrange_form__fails_too_few_g2_points);
+    RUN(test_load_trusted_setup__fails_precompute_too_large);
+    RUN(test_load_trusted_setup__fails_wrong_g1_monomial_length);
+    RUN(test_load_trusted_setup__fails_wrong_g1_lagrange_length);
+    RUN(test_load_trusted_setup__fails_wrong_g2_monomial_length);
+    RUN(test_load_trusted_setup_file__fails_wrong_g1_count);
+    RUN(test_load_trusted_setup_file__fails_wrong_g2_count);
+    RUN(test_load_trusted_setup_file__fails_truncated_g1_lagrange);
+    RUN(test_load_trusted_setup_file__fails_truncated_g2_monomial);
+    RUN(test_load_trusted_setup_file__fails_truncated_g1_monomial);
 
     /*
      * These functions are only executed if we're profiling. To me, it makes sense to put these in
