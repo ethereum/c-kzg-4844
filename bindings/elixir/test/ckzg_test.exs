@@ -301,7 +301,7 @@ defmodule KZGTest do
   test "cell verification accepts batches larger than one extended blob", %{setup: setup} do
     infinity = List.duplicate(<<0xC0, 0::376>>, 129)
     indices = List.duplicate(0, 129)
-    cells = List.duplicate(<<0::16384>>, 129)
+    cells = List.duplicate(<<0::16_384>>, 129)
 
     assert {:ok, true} =
              KZG.verify_cell_kzg_proof_batch(infinity, indices, cells, infinity, setup)
