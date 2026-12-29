@@ -292,4 +292,18 @@ defmodule KZGTest do
       end
     end
   end
+
+  test "recovery rejects more than one extended blob before reading elements", %{setup: setup} do
+    oversized = List.duplicate(nil, 129)
+    assert {:error, :kzg_badargs} = KZG.recover_cells_and_kzg_proofs(oversized, oversized, setup)
+  end
+
+  test "cell verification accepts batches larger than one extended blob", %{setup: setup} do
+    infinity = List.duplicate(<<0xC0, 0::376>>, 129)
+    indices = List.duplicate(0, 129)
+    cells = List.duplicate(<<0::16384>>, 129)
+
+    assert {:ok, true} =
+             KZG.verify_cell_kzg_proof_batch(infinity, indices, cells, infinity, setup)
+  end
 end

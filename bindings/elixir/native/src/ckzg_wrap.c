@@ -48,6 +48,11 @@ static ckzg_atoms_t ckzg_atoms;
 #define MAKE_ATOM_2(item, name) ckzg_atoms.item = enif_make_atom(env, #name)
 #define MAKE_ATOM(name) MAKE_ATOM_2(name, name)
 
+static inline void *alloc_array(size_t count, size_t size) {
+    if (count > SIZE_MAX / size) return NULL;
+    return enif_alloc(count * size);
+}
+
 static inline ERL_NIF_TERM make_error(ErlNifEnv *env, ERL_NIF_TERM error_atom) {
     return enif_make_tuple2(env, ckzg_atoms.error, error_atom);
 }
@@ -605,7 +610,12 @@ static ERL_NIF_TERM recover_cells_and_kzg_proofs_nif(
         goto out;
     }
 
-    cell_indices = enif_alloc(cell_indices_len * sizeof(uint64_t));
+    if (cells_len > CELLS_PER_EXT_BLOB) {
+        msg = make_error(env, ckzg_atoms.kzg_badargs);
+        goto out;
+    }
+
+    cell_indices = alloc_array(cell_indices_len, sizeof(*cell_indices));
     if (cell_indices == NULL) {
         msg = make_error(env, ckzg_atoms.out_of_memory);
         goto out;
@@ -614,7 +624,7 @@ static ERL_NIF_TERM recover_cells_and_kzg_proofs_nif(
     ERL_NIF_TERM head;
     ERL_NIF_TERM tail = argv[0];
 
-    for (int i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
+    for (size_t i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
         ErlNifUInt64 current_u;
         if (!enif_get_uint64(env, head, &current_u)) {
             msg = make_error(env, ckzg_atoms.cell_indices_value_not_uint64);
@@ -624,14 +634,14 @@ static ERL_NIF_TERM recover_cells_and_kzg_proofs_nif(
         cell_indices[i] = (uint64_t)current_u;
     }
 
-    cells = enif_alloc(cells_len * BYTES_PER_CELL);
+    cells = alloc_array(cells_len, sizeof(*cells));
     if (cells == NULL) {
         msg = make_error(env, ckzg_atoms.out_of_memory);
         goto out;
     }
 
     tail = argv[1];
-    for (int i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
+    for (size_t i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
         ErlNifBinary current_b;
         if (!enif_inspect_binary(env, head, &current_b)) {
             msg = make_error(env, ckzg_atoms.cells_value_not_binary);
@@ -761,7 +771,7 @@ static ERL_NIF_TERM verify_cell_kzg_proof_batch_nif(
         goto out;
     }
 
-    commitments = enif_alloc(commitments_len * BYTES_PER_COMMITMENT);
+    commitments = alloc_array(commitments_len, sizeof(*commitments));
     if (commitments == NULL) {
         msg = make_error(env, ckzg_atoms.out_of_memory);
         goto out;
@@ -770,7 +780,7 @@ static ERL_NIF_TERM verify_cell_kzg_proof_batch_nif(
     ERL_NIF_TERM head;
     ERL_NIF_TERM tail = argv[0];
 
-    for (int i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
+    for (size_t i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
         ErlNifBinary current_b;
         if (!enif_inspect_binary(env, head, &current_b)) {
             msg = make_error(env, ckzg_atoms.commitment_not_binary);
@@ -785,14 +795,14 @@ static ERL_NIF_TERM verify_cell_kzg_proof_batch_nif(
         memcpy(&commitments[i], current_b.data, BYTES_PER_COMMITMENT);
     }
 
-    cell_indices = enif_alloc(cell_indices_len * sizeof(uint64_t));
+    cell_indices = alloc_array(cell_indices_len, sizeof(*cell_indices));
     if (cell_indices == NULL) {
         msg = make_error(env, ckzg_atoms.out_of_memory);
         goto out;
     }
 
     tail = argv[1];
-    for (int i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
+    for (size_t i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
         ErlNifUInt64 current_u;
         if (!enif_get_uint64(env, head, &current_u)) {
             msg = make_error(env, ckzg_atoms.cell_indices_value_not_uint64);
@@ -802,14 +812,14 @@ static ERL_NIF_TERM verify_cell_kzg_proof_batch_nif(
         cell_indices[i] = (uint64_t)current_u;
     }
 
-    cells = enif_alloc(cells_len * BYTES_PER_CELL);
+    cells = alloc_array(cells_len, sizeof(*cells));
     if (cells == NULL) {
         msg = make_error(env, ckzg_atoms.out_of_memory);
         goto out;
     }
 
     tail = argv[2];
-    for (int i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
+    for (size_t i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
         ErlNifBinary current_b;
         if (!enif_inspect_binary(env, head, &current_b)) {
             msg = make_error(env, ckzg_atoms.cells_value_not_binary);
@@ -824,14 +834,14 @@ static ERL_NIF_TERM verify_cell_kzg_proof_batch_nif(
         memcpy(&cells[i], current_b.data, BYTES_PER_CELL);
     }
 
-    proofs = enif_alloc(proofs_len * BYTES_PER_PROOF);
+    proofs = alloc_array(proofs_len, sizeof(*proofs));
     if (proofs == NULL) {
         msg = make_error(env, ckzg_atoms.out_of_memory);
         goto out;
     }
 
     tail = argv[3];
-    for (int i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
+    for (size_t i = 0; enif_get_list_cell(env, tail, &head, &tail); i++) {
         ErlNifBinary current_b;
         if (!enif_inspect_binary(env, head, &current_b)) {
             msg = make_error(env, ckzg_atoms.proof_not_binary);
@@ -873,8 +883,10 @@ static ErlNifFunc nif_funcs[] = {
     {"compute_blob_kzg_proof", 3, compute_blob_kzg_proof_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"verify_kzg_proof", 5, verify_kzg_proof_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"verify_blob_kzg_proof", 4, verify_blob_kzg_proof_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"verify_blob_kzg_proof_batch", 4, verify_blob_kzg_proof_batch_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND
-    },
+    {"verify_blob_kzg_proof_batch",
+     4,
+     verify_blob_kzg_proof_batch_nif,
+     ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"compute_cells", 2, compute_cells_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"compute_cells_and_kzg_proofs",
      2,
@@ -884,6 +896,8 @@ static ErlNifFunc nif_funcs[] = {
      3,
      recover_cells_and_kzg_proofs_nif,
      ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"verify_cell_kzg_proof_batch", 5, verify_cell_kzg_proof_batch_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND}
-};
+    {"verify_cell_kzg_proof_batch",
+     5,
+     verify_cell_kzg_proof_batch_nif,
+     ERL_NIF_DIRTY_JOB_CPU_BOUND}};
 ERL_NIF_INIT(Elixir.KZG, nif_funcs, load, NULL, NULL, NULL);
