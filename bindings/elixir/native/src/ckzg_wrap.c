@@ -883,10 +883,8 @@ static ErlNifFunc nif_funcs[] = {
     {"compute_blob_kzg_proof", 3, compute_blob_kzg_proof_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"verify_kzg_proof", 5, verify_kzg_proof_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"verify_blob_kzg_proof", 4, verify_blob_kzg_proof_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"verify_blob_kzg_proof_batch",
-     4,
-     verify_blob_kzg_proof_batch_nif,
-     ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"verify_blob_kzg_proof_batch", 4, verify_blob_kzg_proof_batch_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND
+    },
     {"compute_cells", 2, compute_cells_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"compute_cells_and_kzg_proofs",
      2,
@@ -896,8 +894,6 @@ static ErlNifFunc nif_funcs[] = {
      3,
      recover_cells_and_kzg_proofs_nif,
      ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"verify_cell_kzg_proof_batch",
-     5,
-     verify_cell_kzg_proof_batch_nif,
-     ERL_NIF_DIRTY_JOB_CPU_BOUND}};
+    {"verify_cell_kzg_proof_batch", 5, verify_cell_kzg_proof_batch_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND}
+};
 ERL_NIF_INIT(Elixir.KZG, nif_funcs, load, NULL, NULL, NULL);
