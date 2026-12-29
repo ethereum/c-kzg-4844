@@ -153,6 +153,8 @@ static ERL_NIF_TERM load_trusted_setup_nif(ErlNifEnv *env, int argc, const ERL_N
         return make_error(env, ckzg_atoms.invalid_precompute_arg);
 
     char *name = enif_alloc(file.size + 1);
+    if (name == NULL) return make_error(env, ckzg_atoms.out_of_memory);
+
     memcpy(name, file.data, file.size);
     name[file.size] = '\0';
 
@@ -778,7 +780,7 @@ static ERL_NIF_TERM verify_cell_kzg_proof_batch_nif(
         }
 
         if (current_b.size != BYTES_PER_COMMITMENT) {
-            msg = make_error(env, ckzg_atoms.commitment_not_binary);
+            msg = make_error(env, ckzg_atoms.invalid_commitment_length);
             goto out;
         }
 
